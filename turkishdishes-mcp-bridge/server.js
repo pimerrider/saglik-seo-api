@@ -260,6 +260,90 @@ function snapshotSitemapVerification(maxUrls = MAX_SITEMAP_URLS) {
   };
 }
 
+
+// Authenticated, strictly read-only WordPress access. No arbitrary paths, mutation
+// methods, redirects or caller-supplied credentials. Never log response bodies.
+const WP_ORIGIN = 'https://turkishdishes.net';
+const WP_READ_ROUTES = Object.freeze({
+  identity: '/wp-json/wp/v2/users/me?context=edit&_fields=id,roles',
+  recipe: '/wp-json/wp-abilities/v1/abilities/wp-recipe-maker/get-recipe/run',
+  seo: '/wp-json/wp-abilities/v1/abilities/rank-math/get-post-seo-meta/run',
+  schema: '/wp-json/wp-abilities/v1/abilities/rank-math/get-post-schema/run'
+});
+const WP_SCHEMA_NAMES = new Set(['create-recipe','update-recipe','update-recipe-rows','restore-recipe-revision','list-recipes']);
+function wpCredentials() {
+  const username = process.env.WP_API_USERNAME?.trim();
+  const password = process.env.WP_API_PASSWORD;
+  if (username !== 'turkishdishes-codex' || !password?.trim()) throw new Error('WordPress read credentials are not configured for the dedicated editor');
+  return 'Basic ' + Buffer.from(username + ':' + password.trim(), 'utf8').toString('base64');
+}
+function wpError(message, status) {
+  return Object.assign(new Error(message), { httpStatus: status });
+}
+async function wpRead(route, id, schemaName) {
+  let path = WP_READ_ROUTES[route];
+  if (route === 'editingSchema' && WP_SCHEMA_NAMES.has(schemaName)) {
+    path = '/wp-json/wp-abilities/v1/abilities/wp-recipe-maker/' + schemaName;
+  }
+  if (!path) throw new Error('WordPress route is not allowed');
+  if (['recipe', 'seo', 'schema'].includes(route)) {
+    if (!Number.isSafeInteger(id) || id < 1) throw new Error('A positive integer ID is required');
+    const field = route === 'recipe' ? 'id' : 'post_id';
+    path += '?' + new URLSearchParams({ ['input[' + field + ']']: String(id) });
+  }
+  const authorization = wpCredentials();
+  let response;
+  try {
+    response = await fetch(WP_ORIGIN + path, {
+      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(25000),
+      headers: { Authorization: authorization, Accept: 'application/json', 'User-Agent': 'TurkishDishes-ReadBridge/1.0' }
+    });
+  } catch {
+    throw new Error('WordPress request failed, timed out or redirected; no data verified');
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw wpError('WordPress returned HTTP ' + response.status, response.status);
+  }
+  if (!(response.headers.get('content-type') || '').includes('json')) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('WordPress returned non-JSON; possible hosting challenge');
+  }
+  let data;
+  try {
+    const raw = await response.text();
+    if (raw.length > 2_000_000) throw new Error('limit');
+    data = JSON.parse(raw);
+  } catch { throw new Error('WordPress JSON invalid or exceeds safe size'); }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Unexpected WordPress JSON structure');
+  if (route === 'identity' && (data.id !== 2 || !Array.isArray(data.roles) || !data.roles.includes('editor'))) throw new Error('WordPress identity does not match authorized editor ID 2');
+  if (route === 'recipe' && data.id !== id) throw new Error('WordPress recipe ID mismatch');
+  if ((route === 'seo' || route === 'schema') && data.post_id !== id) throw new Error('WordPress post ID mismatch');
+  return data;
+}
+async function wpVerifiedRead(route, id, schemaName) {
+  await wpRead('identity');
+  return wpRead(route, id, schemaName);
+}
+// Once per process, run bounded read-only pilot. Log only success flags/IDs,
+// never content, auth headers or secret values. SEO service stays available on failure.
+async function wpStartupProbe() {
+  const checks = {};
+  const probe = async (name, fn) => {
+    try { const data = await fn(); checks[name] = { ok: true, ...data }; }
+    catch (err) { checks[name] = { ok: false, status: err.httpStatus || null, reason: String(err.message).slice(0, 140) }; }
+  };
+  await probe('identity', async () => { const x = await wpRead('identity'); return { id: x.id, role: 'editor' }; });
+  if (checks.identity.ok) {
+    await Promise.all([
+      probe('recipe281', async () => { const x = await wpRead('recipe',281); return { id: x.id, parentId: x.parent_post?.id, versionPresent: Boolean(x.version) }; }),
+      probe('seo278', async () => { const x = await wpRead('seo',278); return { postId: x.post_id, fieldCount: Object.keys(x).length }; }),
+      probe('schema278', async () => { const x = await wpRead('schema',278); return { postId: x.post_id, fieldCount: Object.keys(x).length }; })
+    ]);
+  }
+  console.info('wp_read_pilot', JSON.stringify(checks));
+}
+
 function makeServer() {
   const server = new McpServer({ name: 'turkishdishes-seo', version: '0.1.0' });
   function add(name, description, shape, path, normalize) {
@@ -301,6 +385,23 @@ function makeServer() {
     {}, '/site-summary', () => ({ siteUrl: SITE, sitemapUrl: SITEMAP }));
   add('project_context', 'Read TurkishDishes editorial context.',
     {}, '/project-context', () => ({}));
+
+  // WP fields are exposed only to the existing OAuth-authorized owner, read-only.
+  function addWp(name, description, shape, handler) {
+    server.tool(name, description, shape, async (args) => {
+      try {
+        const data = await handler(args);
+        return { content: [{ type: 'text', text: JSON.stringify({ data, fetchedAt: new Date().toISOString(), mode: 'live_read_only' }) }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: 'text', text: String(error.message ?? error) }] };
+      }
+    });
+  }
+  addWp('wp_access_check', 'Verify the dedicated WordPress editor identity without exposing credentials.', {}, () => wpRead('identity'));
+  addWp('wp_get_recipe', 'Read an existing WP Recipe Maker card, including version and all returned fields. No edit.', { id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }, a => wpVerifiedRead('recipe', a.id));
+  addWp('wp_get_post_seo_meta', 'Read all Rank Math SEO metadata returned for one WordPress post. No edit.', { postId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }, a => wpVerifiedRead('seo', a.postId));
+  addWp('wp_get_post_schema', 'Read Rank Math schema for one WordPress post. No edit.', { postId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }, a => wpVerifiedRead('schema', a.postId));
+  addWp('wp_get_recipe_edit_schema', 'Read the schema of one allowlisted WPRM editing or listing ability; never execute it.', { name: z.enum(['create-recipe','update-recipe','update-recipe-rows','restore-recipe-revision','list-recipes']) }, a => wpVerifiedRead('editingSchema', null, a.name));
   // /project-log intentionally not exposed: it writes project state.
   return server;
 }
@@ -325,4 +426,7 @@ app.post('/mcp', requireAuth, async (req, res) => {
     }
   }
 });
-app.listen(PORT, '0.0.0.0', () => console.log('TurkishDishes MCP bridge listening'));
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('TurkishDishes MCP bridge listening');
+  void wpStartupProbe().catch(() => console.warn('wp_read_pilot', 'unexpected failure'));
+});
