@@ -620,7 +620,7 @@ function makeServer(auth) {
   const recipeId={id:pid,expected_version:z.string().min(1).max(100),draftIsolationVerified:z.boolean().optional().describe('True only after the draft has been verified not embedded in any live page.')};
   const textField=(max)=>z.string().max(max).optional();
   const times=z.object({prep:z.number().int().min(0).max(525600).nullable().optional(),cook:z.number().int().min(0).max(525600).nullable().optional(),custom:z.number().int().min(0).max(525600).nullable().optional(),custom_label:textField(100),custom_times:z.array(z.object({label:z.string().max(100),minutes:z.number().int().min(0).max(525600).nullable()}).strict()).max(20).optional(),total:z.number().int().min(1).max(525600).nullable().optional()}).strict();
-  const tagValues=z.record(z.array(z.string().min(1).max(200)).max(50));
+  const tagValues=z.record(z.string(),z.array(z.string().min(1).max(200)).max(50));
   const ingredient=z.union([z.string().min(1).max(500),z.object({name:z.string().min(1).max(500),amount:textField(100),unit:textField(100),notes:textField(500)}).strict()]);
   const step=z.union([z.string().min(1).max(5000),z.object({text:z.string().min(1).max(5000),type:z.enum(['instruction','tip']).optional()}).strict()]);
   const equipment=z.union([z.string().min(1).max(500),z.object({name:z.string().min(1).max(500),amount:textField(100),notes:textField(500)}).strict()]);
