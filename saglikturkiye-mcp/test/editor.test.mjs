@@ -6,11 +6,13 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerEditorTools, wpJson } from '../wordpress-editor.js';
 
-let post, roles, writes, onWrite;
+let post, roles, writes, onWrite, seo, onSeo;
 beforeEach(() => {
   post = { id: 5, type: 'post', status: 'draft', slug: 'deneme', link: 'https://saglikliturkiye.net/deneme/', date: 'd', date_gmt: 'd', modified: 'a', modified_gmt: 'a',
     title: { raw: 'Eski' }, content: { raw: '<p>Eski içerik ğüşıöç</p>' }, excerpt: { raw: '' }, featured_media: 9, author: 2, categories: [1], tags: [2], meta: {} };
   roles = ['editor']; writes = 0;
+  seo = { post_id: 5, title: 'Eski SEO', description: 'Eski', focus_keyword: 'eski', robots: ['index'], seo_score: 61 };
+  onSeo = b => { for (const [k, v] of Object.entries(b.meta)) seo[k.replace('rank_math_', '')] = v; };
   onWrite = b => { for (const [k, v] of Object.entries(b)) post[k] = { raw: v }; post.modified = 'b'; };
   process.env.WP_API_USERNAME = 'mock'; process.env.WP_API_PASSWORD = 'mock';
   delete process.env.WP_WRITE_ENABLED; delete process.env.WP_LIVE_WRITE_ENABLED;
@@ -22,6 +24,8 @@ beforeEach(() => {
     if (u.pathname.endsWith('/users/me')) r = { id: 7, roles };
     else if (u.pathname.endsWith('/posts')) r = [post];
     else if (u.pathname.endsWith('/posts/5')) { if (o.method === 'POST') { writes++; onWrite(JSON.parse(o.body)); } r = post; }
+    else if (u.pathname.endsWith('/rank-math/get-post-seo-meta/run')) { assert.equal(u.searchParams.get('input[post_id]'), '5'); r = seo; }
+    else if (u.pathname === '/wp-json/rankmath/v1/updateMeta') { writes++; onSeo(JSON.parse(o.body)); r = { slug: true, schemas: [] }; }
     else return new Response('{"code":"rest_post_invalid_id"}', { status: 404 });
     return new Response(JSON.stringify(r), { headers: { 'x-wp-total': '240', 'x-wp-totalpages': '12' } });
   };
@@ -45,8 +49,8 @@ const applyWith = (p, extra = {}) => ({ ...proposal, apply: true, backupSaved: t
 test('tools and read operations', async () => {
   const { client, call } = await connect(['read:seo']);
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(t => t.name), ['wp_access_check', 'wp_list_posts', 'wp_get_post', 'wp_update_post']);
-  assert.deepEqual(tools.map(t => t.annotations.readOnlyHint), [true, true, true, false]);
+  assert.deepEqual(tools.map(t => t.name), ['wp_access_check', 'wp_list_posts', 'wp_get_post', 'wp_get_post_seo_meta', 'wp_update_post_seo_meta', 'wp_update_post']);
+  assert.deepEqual(tools.map(t => t.annotations.readOnlyHint), [true, true, true, true, false, false]);
   assert.equal((await call('wp_list_posts')).total, 240);
   assert.equal((await call('wp_get_post', { postId: 5 })).content.raw, '<p>Eski içerik ğüşıöç</p>');
   assert.match((await call('wp_get_post', { postId: 6 })).error, /404 \(rest_post_invalid_id\)/);
@@ -119,4 +123,30 @@ test('a failed write is never reported as clean failure', async () => {
   const p = await call('wp_update_post', proposal);
   onWrite = () => { throw new Error('socket'); };
   assert.match((await call('wp_update_post', applyWith(p))).error, /outcome UNKNOWN/);
+});
+
+const seoChange = { postId: 5, fields: { title: 'Safra Kesesi Taşı & Belirtileri', focus_keyword: 'safra kesesi taşı, safra taşı' } };
+test('Rank Math update sends only the allowed fields and is verified', async () => {
+  process.env.WP_WRITE_ENABLED = 'true'; process.env.WP_LIVE_WRITE_ENABLED = 'true'; post.status = 'publish';
+  const { call } = await connect(RW);
+  let sent; onSeo = b => { sent = b; seo.title = 'Safra Kesesi Taşı &amp; Belirtileri'; seo.focus_keyword = 'safra kesesi taşı,safra taşı'; };
+  const p = await call('wp_update_post_seo_meta', seoChange);
+  assert.equal(p.mode, 'preview'); assert.equal(p.before.title, 'Eski SEO'); assert.equal(writes, 0);
+  const r = await call('wp_update_post_seo_meta', { ...seoChange, apply: true, backupSaved: true, confirmation: p.confirmation });
+  assert.equal(r.verified, true);
+  assert.deepEqual(sent, { objectType: 'post', objectID: 5, meta: { rank_math_title: seoChange.fields.title, rank_math_focus_keyword: seoChange.fields.focus_keyword } });
+});
+test('Rank Math update has the same guards', async () => {
+  const { call } = await connect(RW);
+  const p = await call('wp_update_post_seo_meta', seoChange);
+  const go = extra => call('wp_update_post_seo_meta', { ...seoChange, apply: true, backupSaved: true, confirmation: p.confirmation, ...extra });
+  assert.match((await go()).error, /WRITE_DISABLED/);
+  process.env.WP_WRITE_ENABLED = 'true';
+  assert.match((await go({ backupSaved: false })).error, /BACKUP_REQUIRED/);
+  assert.match((await go({ confirmation: 'a'.repeat(64) })).error, /STALE_PREVIEW/);
+  assert.match((await call('wp_update_post_seo_meta', { postId: 5, fields: { title: '%title% x' } })).error, /Plain text only/);
+  assert.match((await call('wp_update_post_seo_meta', { postId: 5, fields: { robots: 'noindex' } })).error, /robots|unrecognized/i);
+  assert.equal(writes, 0);
+  onSeo = () => {}; // Rank Math silently skips fields the user may not edit.
+  assert.match((await go()).error, /SEO_WRITE_UNVERIFIED.*title, focus_keyword/);
 });

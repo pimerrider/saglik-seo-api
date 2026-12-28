@@ -25,12 +25,12 @@ No production branch merges or modifications to TurkishDishes bridge.
 
 ## WordPress editing (wordpress-editor.js)
 
-Tools: wp_access_check, wp_list_posts, wp_get_post, wp_update_post (title, raw content, excerpt only).
+Tools: wp_access_check, wp_list_posts, wp_get_post, wp_update_post (title, raw content, excerpt only), wp_get_post_seo_meta, wp_update_post_seo_meta (Rank Math title, description, focus keyword only).
 Flow: preview -> save the before-state -> apply with the returned confirmation -> automatic read-back.
 
 - `WP_API_USERNAME`, `WP_API_PASSWORD`: application password of a dedicated user with only the Editor role. Administrators are refused.
 - `WP_WRITE_ENABLED=true`: allows writes to draft/pending posts, together with the `write:wp` OAuth scope.
 - `WP_LIVE_WRITE_ENABLED=true`: also allows writes to published posts. Enable only after a draft test.
 
-Rank Math fields are not writable yet; that needs the MCP Adapter and an adapted Rank Math plugin on the site.
+Rank Math is read through its `rank-math/get-post-seo-meta` ability and written through its own `rankmath/v1/updateMeta` route, so no extra plugin is needed. Its score is recalculated only in the WordPress editor.
 Run `npm test` (mocked WordPress only).
