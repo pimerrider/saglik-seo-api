@@ -4,9 +4,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
 import * as cheerio from 'cheerio';
+import { registerEditorTools, writeEnabled } from './wordpress-editor.js';
 
-// This is an independent, read-only service for saglikliturkiye.net.
-// Never import TurkishDishes bridge files or write to WordPress / upstream APIs.
+// This is an independent service for saglikliturkiye.net. SEO tools are read-only;
+// guarded WordPress post editing lives in wordpress-editor.js and is off by default.
+// Never import TurkishDishes bridge files or write to upstream APIs.
 const PORT = Number(process.env.PORT || 3000);
 const SITE = 'https://saglikliturkiye.net/';
 const API = 'https://saglik-seo-api-1.onrender.com';
@@ -18,16 +20,16 @@ const MAX_URLS = 5000;
 const MAX_XML_DOCS = 40;
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '32kb' }));
+app.use(express.json({ limit: '512kb' }));
 const hostAllowed = h => h === 'saglikliturkiye.net' || h === 'www.saglikliturkiye.net';
 function permitted(value) {
   const u = new URL(value);
   if (u.protocol !== 'https:' || !hostAllowed(u.hostname) || u.username || u.password || u.port) throw Error('Only HTTPS saglikliturkiye.net URLs allowed');
   return u.href;
 }
-const metadata = { resource: RESOURCE, authorization_servers: [ISSUER.replace(/\/$/,'')], scopes_supported: ['read:seo'], bearer_methods_supported: ['header'] };
-app.get('/.well-known/oauth-protected-resource', (_q,r)=>r.json(metadata));
-app.get('/.well-known/oauth-protected-resource/mcp', (_q,r)=>r.json(metadata));
+const metadata = () => ({ resource: RESOURCE, authorization_servers: [ISSUER.replace(/\/$/,'')], scopes_supported: writeEnabled() ? ['read:seo','write:wp'] : ['read:seo'], bearer_methods_supported: ['header'] });
+app.get('/.well-known/oauth-protected-resource', (_q,r)=>r.json(metadata()));
+app.get('/.well-known/oauth-protected-resource/mcp', (_q,r)=>r.json(metadata()));
 app.get('/health', (_q,r)=>r.json({ok:true,service:'saglikturkiye-mcp',site:SITE,authConfigured:!!ALLOWED_SUB}));
 async function auth(req,res,next) {
   if (!ALLOWED_SUB) return res.status(503).json({error:'AUTH0_ALLOWED_SUB not configured; fail closed'});
@@ -35,7 +37,9 @@ async function auth(req,res,next) {
   if (!header.startsWith('Bearer ')) return res.status(401).set('WWW-Authenticate','Bearer resource_metadata="'+RESOURCE+'/.well-known/oauth-protected-resource/mcp"').json({error:'Bearer token required'});
   try {
     const {payload} = await jwtVerify(header.slice(7),JWKS,{issuer:ISSUER,audience:RESOURCE,algorithms:['RS256'],clockTolerance:30});
-    if (payload.sub !== ALLOWED_SUB || !String(payload.scope||'').split(/\s+/).includes('read:seo')) return res.status(403).json({error:'Forbidden'});
+    const scopes = String(payload.scope||'').split(/\s+/);
+    if (payload.sub !== ALLOWED_SUB || !scopes.includes('read:seo')) return res.status(403).json({error:'Forbidden'});
+    req.auth = { subject: payload.sub, scopes };
     next();
   } catch { return res.status(401).json({error:'Invalid OAuth token'}); }
 }
@@ -138,7 +142,7 @@ async function googleReport(endpoint,body) {
     period:{startDate:body.startDate,endDate:body.endDate},
     note:'Search Console metrics can lag; GA4 metrics require a separately authorized GA4 property.'};
 }
-function serverFactory(){
+function serverFactory(auth){
  const m=new McpServer({name:'saglikturkiye-seo',version:'1.0.0'});
  const add=(name,desc,schema,fn)=>m.tool(name,desc,schema,async a=>{try{return {content:[{type:'text',text:JSON.stringify(await fn(a))}]}}catch(e){return {isError:true,content:[{type:'text',text:String(e.message||e)}]}}});
  add('get_sitemap_urls','Retrieve VERIFIED saglikliturkiye.net sitemap URLs. Read-only.',{maxUrls:z.number().int().min(1).max(MAX_URLS).optional()},a=>siteMap(a.maxUrls||MAX_URLS));
@@ -175,11 +179,12 @@ function serverFactory(){
   const links=[];for(const c of candidates){try{links.push({...await inspect(c.url),score:c.score})}catch(e){links.push({url:c.url,verified:false,error:String(e.message)})}}
   return {topic:a.topic,sitemapStatus:sm.cacheStatus,verificationSource:sm.verificationSource,links,note:'Suggestions are not an editorial approval; check semantic fit before linking.'};
  });
+ registerEditorTools(m,auth);
  return m;
 }
 app.get('/mcp',auth,(_q,r)=>r.status(405).set('Allow','POST').end());
 app.post('/mcp',auth,async(req,res)=>{
- const server=serverFactory(),transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
+ const server=serverFactory(req.auth),transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined});
  res.on('close',()=>{transport.close().catch(()=>{});server.close().catch(()=>{})});
  try{await server.connect(transport);await transport.handleRequest(req,res,req.body)}
  catch(e){console.error('mcp_error',e.message);if(!res.headersSent)res.status(500).json({error:'MCP transport failure'})}

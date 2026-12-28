@@ -1,6 +1,6 @@
-# Sağlıklı Türkiye — isolated read-only MCP bridge
+# Sağlıklı Türkiye — isolated MCP bridge
 
-Only for https://saglikliturkiye.net/ . Uses the existing multi-site SEO API read-only sitemap endpoint, falling back to direct public XML. No TurkishDishes service or WordPress writes.
+Only for https://saglikliturkiye.net/ . Uses the existing multi-site SEO API read-only sitemap endpoint, falling back to direct public XML. No TurkishDishes service. WordPress editing exists but is off by default (see below).
 
 ## Deployment
 Git branch: saglikturkiye-mcp-isolated
@@ -12,8 +12,8 @@ Env: AUTH0_ALLOWED_SUB (required for MCP access); MCP_RESOURCE_URL must be the e
 Auth0 must issue RS256 access tokens with audience equal to MCP_RESOURCE_URL and scope read:seo. The owner must configure a separate Auth0 API resource for the new service. MCP denies all access without an allowed subject.
 
 Tools: get_sitemap_urls, verify_page, suggest_internal_links.
-All operations are read-only. Sitemap membership is not indexability certification; links need semantic editorial review.
-No production branch merges, WordPress mutations, or modifications to TurkishDishes bridge.
+These SEO operations are read-only. Sitemap membership is not indexability certification; links need semantic editorial review.
+No production branch merges or modifications to TurkishDishes bridge.
 
 ## November 2026 health-site additions
 
@@ -22,3 +22,15 @@ No production branch merges, WordPress mutations, or modifications to TurkishDis
 - `data/revision-registry.json` is the durable editorial ledger with an empty initial `records` array. This ledger does **not** update automatically: after a verified review or revision, authorized editors must commit the validated record to this dedicated branch using GitHub, preserving record history.
 - Never invent earlier revisions, edit TurkishDishes data, or treat sitemap membership as proof of Google indexing.
 - Google Search Console remains unconnected for saglikliturkiye.net until ownership and authorization are verified; do not claim real GSC measurements without a successful query.
+
+## WordPress editing (wordpress-editor.js)
+
+Tools: wp_access_check, wp_list_posts, wp_get_post, wp_update_post (title, raw content, excerpt only).
+Flow: preview -> save the before-state -> apply with the returned confirmation -> automatic read-back.
+
+- `WP_API_USERNAME`, `WP_API_PASSWORD`: application password of a dedicated user with only the Editor role. Administrators are refused.
+- `WP_WRITE_ENABLED=true`: allows writes to draft/pending posts, together with the `write:wp` OAuth scope.
+- `WP_LIVE_WRITE_ENABLED=true`: also allows writes to published posts. Enable only after a draft test.
+
+Rank Math fields are not writable yet; that needs the MCP Adapter and an adapted Rank Math plugin on the site.
+Run `npm test` (mocked WordPress only).

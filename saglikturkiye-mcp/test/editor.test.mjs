@@ -1,0 +1,122 @@
+// Mocked WordPress only: no request in this file reaches the real site.
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { registerEditorTools, wpJson } from '../wordpress-editor.js';
+
+let post, roles, writes, onWrite;
+beforeEach(() => {
+  post = { id: 5, type: 'post', status: 'draft', slug: 'deneme', link: 'https://saglikliturkiye.net/deneme/', date: 'd', date_gmt: 'd', modified: 'a', modified_gmt: 'a',
+    title: { raw: 'Eski' }, content: { raw: '<p>Eski içerik ğüşıöç</p>' }, excerpt: { raw: '' }, featured_media: 9, author: 2, categories: [1], tags: [2], meta: {} };
+  roles = ['editor']; writes = 0;
+  onWrite = b => { for (const [k, v] of Object.entries(b)) post[k] = { raw: v }; post.modified = 'b'; };
+  process.env.WP_API_USERNAME = 'mock'; process.env.WP_API_PASSWORD = 'mock';
+  delete process.env.WP_WRITE_ENABLED; delete process.env.WP_LIVE_WRITE_ENABLED;
+  globalThis.fetch = async (url, o) => {
+    const u = new URL(url);
+    assert.equal(u.origin, 'https://saglikliturkiye.net');
+    assert.equal(o.redirect, 'error');
+    let r;
+    if (u.pathname.endsWith('/users/me')) r = { id: 7, roles };
+    else if (u.pathname.endsWith('/posts')) r = [post];
+    else if (u.pathname.endsWith('/posts/5')) { if (o.method === 'POST') { writes++; onWrite(JSON.parse(o.body)); } r = post; }
+    else return new Response('{"code":"rest_post_invalid_id"}', { status: 404 });
+    return new Response(JSON.stringify(r), { headers: { 'x-wp-total': '240', 'x-wp-totalpages': '12' } });
+  };
+});
+async function connect(scopes) {
+  const [c, s] = InMemoryTransport.createLinkedPair();
+  const server = new McpServer({ name: 'mock', version: '1' });
+  registerEditorTools(server, { scopes });
+  const client = new Client({ name: 'mock', version: '1' });
+  await server.connect(s); await client.connect(c);
+  const call = async (name, args = {}) => {
+    const r = await client.callTool({ name, arguments: args });
+    return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text).data;
+  };
+  return { client, call };
+}
+const RW = ['read:seo', 'write:wp'];
+const proposal = { postId: 5, changes: { title: 'Yeni', content: '<p>Yeni içerik ğüşıöç</p>' } };
+const applyWith = (p, extra = {}) => ({ ...proposal, apply: true, backupSaved: true, confirmation: p.confirmation, ...extra });
+
+test('tools and read operations', async () => {
+  const { client, call } = await connect(['read:seo']);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(t => t.name), ['wp_access_check', 'wp_list_posts', 'wp_get_post', 'wp_update_post']);
+  assert.deepEqual(tools.map(t => t.annotations.readOnlyHint), [true, true, true, false]);
+  assert.equal((await call('wp_list_posts')).total, 240);
+  assert.equal((await call('wp_get_post', { postId: 5 })).content.raw, '<p>Eski içerik ğüşıöç</p>');
+  assert.match((await call('wp_get_post', { postId: 6 })).error, /404 \(rest_post_invalid_id\)/);
+  assert.equal((await call('wp_access_check')).writeEnabled, false);
+});
+test('scope and server switch are both required', async () => {
+  const ro = await connect(['read:seo']), rw = await connect(RW);
+  const p = await ro.call('wp_update_post', proposal);
+  assert.equal(p.mode, 'preview');
+  assert.match((await rw.call('wp_update_post', applyWith(p))).error, /WRITE_DISABLED/);
+  process.env.WP_WRITE_ENABLED = 'true';
+  assert.match((await ro.call('wp_update_post', applyWith(p))).error, /WRITE_DISABLED/);
+  assert.equal(writes, 0);
+});
+test('backup, confirmation and staleness', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  const { call } = await connect(RW);
+  const p = await call('wp_update_post', proposal);
+  assert.match((await call('wp_update_post', applyWith(p, { backupSaved: false }))).error, /BACKUP_REQUIRED/);
+  assert.match((await call('wp_update_post', applyWith(p, { confirmation: undefined }))).error, /STALE_PREVIEW/);
+  assert.match((await call('wp_update_post', applyWith(p, { changes: { title: 'Başka' } }))).error, /STALE_PREVIEW/);
+  post.content = { raw: 'panelden değişti' };
+  assert.match((await call('wp_update_post', applyWith(p))).error, /STALE_PREVIEW/);
+  assert.equal(writes, 0);
+});
+test('draft write is verified and changes only requested fields', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  const { call } = await connect(RW);
+  let sent; const base = onWrite; onWrite = b => { sent = b; base(b); };
+  const r = await call('wp_update_post', applyWith(await call('wp_update_post', proposal)));
+  assert.equal(r.verified, true);
+  assert.deepEqual(sent, proposal.changes);
+  assert.equal(r.before.title.raw, 'Eski');
+  assert.equal(writes, 1);
+});
+test('published posts need the live switch', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  for (const status of ['publish', 'future', 'private']) {
+    post.status = status;
+    const { call } = await connect(RW);
+    assert.match((await call('wp_update_post', applyWith(await call('wp_update_post', proposal)))).error, /LIVE_WRITE_DISABLED/);
+  }
+  assert.equal(writes, 0);
+  process.env.WP_LIVE_WRITE_ENABLED = 'true'; post.status = 'publish';
+  const { call } = await connect(RW);
+  assert.equal((await call('wp_update_post', applyWith(await call('wp_update_post', proposal)))).verified, true);
+});
+test('altered or protected fields after save are reported', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  const { call } = await connect(RW);
+  onWrite = b => { post.title = { raw: b.title }; post.content = { raw: 'süzüldü' }; post.slug = 'baska'; };
+  assert.match((await call('wp_update_post', applyWith(await call('wp_update_post', proposal)))).error, /UNVERIFIED.*slug, content/);
+});
+test('refuses admins, status changes, empty content and foreign paths', async () => {
+  const { call } = await connect(RW);
+  assert.match((await call('wp_update_post', { postId: 5, changes: { content: '  ' } })).error, /Empty content/);
+  assert.match((await call('wp_update_post', { postId: 5, changes: { status: 'publish' } })).error, /status|unrecognized/i);
+  for (const bad of [['administrator'], ['editor', 'administrator'], ['author']]) {
+    roles = bad;
+    assert.match((await call('wp_list_posts')).error, /IDENTITY_REJECTED/);
+  }
+  delete process.env.WP_API_PASSWORD;
+  assert.match((await call('wp_list_posts')).error, /NOT_CONFIGURED/);
+  await assert.rejects(wpJson('https://example.com/wp-json/x'), /path rejected/);
+  assert.equal(writes, 0);
+});
+test('a failed write is never reported as clean failure', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  const { call } = await connect(RW);
+  const p = await call('wp_update_post', proposal);
+  onWrite = () => { throw new Error('socket'); };
+  assert.match((await call('wp_update_post', applyWith(p))).error, /outcome UNKNOWN/);
+});
