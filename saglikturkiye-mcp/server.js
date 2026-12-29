@@ -123,7 +123,7 @@ async function readArticle(url,maxChars=80000){
 }
 // Read-only Google reporting via existing SEO API. No tokens or service-account keys exposed.
 async function googleReport(endpoint,body) {
-  const allowed=new Set(['/gsc-data','/gsc-pages','/ga4-pages','/ga4-traffic']);
+  const allowed=new Set(['/gsc-data','/gsc-pages','/gsc-page-queries','/ga4-pages','/ga4-traffic']);
   if(!allowed.has(endpoint))throw Error('Reporting endpoint not allowed');
   let r;
   try {
@@ -148,14 +148,19 @@ function serverFactory(auth){
  add('get_sitemap_urls','Retrieve VERIFIED saglikliturkiye.net sitemap URLs. Read-only.',{maxUrls:z.number().int().min(1).max(MAX_URLS).optional()},a=>siteMap(a.maxUrls||MAX_URLS));
  add('verify_page','Fetch the real health-site HTML and verify its title, H1 and canonical. Read-only.',{url:z.string().url()},a=>inspect(a.url));
  add('read_article','Read published health article body text from live public HTML. Read-only; no WordPress credentials.',{url:z.string().url(),maxChars:z.number().int().min(2000).max(100000).optional()},a=>readArticle(a.url,a.maxChars||80000));
- add('gsc_report','Read real Search Console queries or pages for saglikliturkiye.net via authorized existing SEO API. No write access.',{
+ add('gsc_report','Read real Search Console queries or pages for saglikliturkiye.net via authorized existing SEO API. Pass pageUrl to get only the queries of that one page. No write access.',{
   startDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   view:z.enum(['queries','pages']).optional(),
-  property:z.enum(['url_prefix','domain']).optional()
+  property:z.enum(['url_prefix','domain']).optional(),
+  pageUrl:z.string().url().optional()
  },async a=>{
   if(a.startDate>a.endDate)throw Error('startDate must not exceed endDate');
   const siteUrl=a.property==='domain'?'sc-domain:saglikliturkiye.net':SITE;
+  if(a.pageUrl){
+    if(a.view==='pages')throw Error('pageUrl works with view=queries only');
+    return googleReport('/gsc-page-queries',{siteUrl,pageUrl:permitted(a.pageUrl),startDate:a.startDate,endDate:a.endDate,rowLimit:5000});
+  }
   return googleReport(a.view==='pages'?'/gsc-pages':'/gsc-data',{
     siteUrl,startDate:a.startDate,endDate:a.endDate,rowLimit:50,
     ...(a.view==='pages'?{}:{dimensions:['query']})
