@@ -25,7 +25,7 @@ No production branch merges or modifications to TurkishDishes bridge.
 
 ## WordPress editing (wordpress-editor.js)
 
-Tools: wp_access_check, wp_list_posts, wp_get_post, wp_update_post (title, raw content, excerpt only), wp_get_post_seo_meta, wp_update_post_seo_meta (Rank Math title, description, focus keyword only).
+Tools: wp_access_check, wp_list_posts, wp_get_post, wp_list_categories, wp_update_post (title, raw content, excerpt and existing categories only), wp_get_post_seo_meta, wp_update_post_seo_meta (Rank Math title, description, focus keyword only).
 Flow: preview -> save the before-state -> apply with the returned confirmation -> automatic read-back.
 
 - `WP_API_USERNAME`, `WP_API_PASSWORD`: application password of a dedicated user with only the Editor role. Administrators are refused.

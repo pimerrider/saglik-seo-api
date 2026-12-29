@@ -13,7 +13,7 @@ beforeEach(() => {
   roles = ['editor']; writes = 0;
   seo = { post_id: 5, title: 'Eski SEO', description: 'Eski', focus_keyword: 'eski', robots: ['index'], seo_score: 61 };
   onSeo = b => { for (const [k, v] of Object.entries(b.meta)) seo[k.replace('rank_math_', '')] = v; };
-  onWrite = b => { for (const [k, v] of Object.entries(b)) post[k] = { raw: v }; post.modified = 'b'; };
+  onWrite = b => { for (const [k, v] of Object.entries(b)) post[k] = k === 'categories' ? v : { raw: v }; post.modified = 'b'; };
   process.env.WP_API_USERNAME = 'mock'; process.env.WP_API_PASSWORD = 'mock';
   delete process.env.WP_WRITE_ENABLED; delete process.env.WP_LIVE_WRITE_ENABLED;
   globalThis.fetch = async (url, o) => {
@@ -23,6 +23,7 @@ beforeEach(() => {
     let r;
     if (u.pathname.endsWith('/users/me')) r = { id: 7, roles };
     else if (u.pathname.endsWith('/posts')) r = [post];
+    else if (u.pathname.endsWith('/categories')) r = [{ id: 1, name: 'A' }, { id: 3, name: 'B' }, { id: 4, name: 'C' }];
     else if (u.pathname.endsWith('/posts/5')) { if (o.method === 'POST') { writes++; onWrite(JSON.parse(o.body)); } r = post; }
     else if (u.pathname.endsWith('/rank-math/get-post-seo-meta/run')) { assert.equal(u.searchParams.get('input[post_id]'), '5'); r = seo; }
     else if (u.pathname === '/wp-json/rankmath/v1/updateMeta') { writes++; onSeo(JSON.parse(o.body)); r = { slug: true, schemas: [] }; }
@@ -49,8 +50,8 @@ const applyWith = (p, extra = {}) => ({ ...proposal, apply: true, backupSaved: t
 test('tools and read operations', async () => {
   const { client, call } = await connect(['read:seo']);
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(t => t.name), ['wp_access_check', 'wp_list_posts', 'wp_get_post', 'wp_get_post_seo_meta', 'wp_update_post_seo_meta', 'wp_update_post']);
-  assert.deepEqual(tools.map(t => t.annotations.readOnlyHint), [true, true, true, true, false, false]);
+  assert.deepEqual(tools.map(t => t.name), ['wp_access_check', 'wp_list_posts', 'wp_list_categories', 'wp_get_post', 'wp_get_post_seo_meta', 'wp_update_post_seo_meta', 'wp_update_post']);
+  assert.deepEqual(tools.map(t => t.annotations.readOnlyHint), [true, true, true, true, true, false, false]);
   assert.equal((await call('wp_list_posts')).total, 240);
   assert.equal((await call('wp_get_post', { postId: 5 })).content.raw, '<p>Eski içerik ğüşıöç</p>');
   assert.match((await call('wp_get_post', { postId: 6 })).error, /404 \(rest_post_invalid_id\)/);
@@ -123,6 +124,25 @@ test('a failed write is never reported as clean failure', async () => {
   const p = await call('wp_update_post', proposal);
   onWrite = () => { throw new Error('socket'); };
   assert.match((await call('wp_update_post', applyWith(p))).error, /outcome UNKNOWN/);
+});
+
+test('categories: only existing ones, verified, and protected when not requested', async () => {
+  process.env.WP_WRITE_ENABLED = 'true';
+  const { call } = await connect(RW);
+  const cat = ids => ({ postId: 5, changes: { categories: ids } });
+  assert.equal((await call('wp_list_categories')).length, 3);
+  assert.match((await call('wp_update_post', cat([99]))).error, /Unknown category/);
+  assert.match((await call('wp_update_post', cat([3, 3]))).error, /Duplicate category/);
+  assert.match((await call('wp_update_post', cat([]))).error, /categories|small/i);
+  assert.equal(writes, 0);
+  const go = async c => call('wp_update_post', { ...c, apply: true, backupSaved: true, confirmation: (await call('wp_update_post', c)).confirmation });
+  onWrite = b => { post.categories = [...b.categories].reverse(); };
+  const r = await go(cat([3, 4]));
+  assert.equal(r.verified, true); assert.deepEqual(r.before.categories, [1]);
+  onWrite = () => {};
+  assert.match((await go(cat([1]))).error, /UNVERIFIED.*categories/);
+  onWrite = b => { post.title = { raw: b.title }; post.content = { raw: b.content }; post.categories = [1]; };
+  assert.match((await go(proposal)).error, /UNVERIFIED.*categories/);
 });
 
 const seoChange = { postId: 5, fields: { title: 'Safra Kesesi Taşı & Belirtileri', focus_keyword: 'safra kesesi taşı, safra taşı' } };
