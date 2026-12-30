@@ -122,7 +122,19 @@ async function readArticle(url,maxChars=80000){
   return {url,title,canonical,wordCount:words.length,returnedCharacters:Math.min(maxChars,textContent.length),totalCharacters:textContent.length,truncated:textContent.length>maxChars,contentText:textContent.slice(0,maxChars),verifiedAt:new Date().toISOString(),source:'public_html'};
 }
 // Read-only Google reporting via existing SEO API. No tokens or service-account keys exposed.
-async function googleReport(endpoint,body) {
+// The upstream sorts by clicks, so low-click sites would get an alphabetical slice; rank by impressions here.
+export function topQueries(rows,limit=150){
+  const map=new Map();
+  for(const x of rows){
+    const q=map.get(x.query)||{query:x.query,clicks:0,impressions:0,weighted:0,pages:[]};
+    q.clicks+=x.clicks;q.impressions+=x.impressions;q.weighted+=x.position*x.impressions;
+    q.pages.push({page:x.page,impressions:x.impressions});map.set(x.query,q);
+  }
+  return [...map.values()].sort((a,b)=>b.impressions-a.impressions||b.clicks-a.clicks).slice(0,limit)
+    .map(({weighted,...q})=>({...q,position:Math.round(weighted/q.impressions*10)/10,
+      pages:q.pages.sort((a,b)=>b.impressions-a.impressions).slice(0,3)}));
+}
+async function googleReport(endpoint,body,shape=null) {
   const allowed=new Set(['/gsc-data','/gsc-pages','/gsc-page-queries','/ga4-pages','/ga4-traffic']);
   if(!allowed.has(endpoint))throw Error('Reporting endpoint not allowed');
   let r;
@@ -137,8 +149,7 @@ async function googleReport(endpoint,body) {
   const d=await r.json();
   if(!Array.isArray(d.rows))throw Error('Expected rows missing in reporting response');
   return {source:'existing_seo_api',site:'saglikliturkiye.net',endpoint,
-    count:d.count ?? d.rows.length,rows:d.rows.slice(0,50),
-    returnedRows:Math.min(d.rows.length,50),
+    count:d.count ?? d.rows.length,...(rows=>({rows,returnedRows:rows.length}))(shape?shape(d.rows):d.rows.slice(0,50)),
     period:{startDate:body.startDate,endDate:body.endDate},
     note:'Search Console metrics can lag; GA4 metrics require a separately authorized GA4 property.'};
 }
@@ -148,19 +159,20 @@ function serverFactory(auth){
  add('get_sitemap_urls','Retrieve VERIFIED saglikliturkiye.net sitemap URLs. Read-only.',{maxUrls:z.number().int().min(1).max(MAX_URLS).optional()},a=>siteMap(a.maxUrls||MAX_URLS));
  add('verify_page','Fetch the real health-site HTML and verify its title, H1 and canonical. Read-only.',{url:z.string().url()},a=>inspect(a.url));
  add('read_article','Read published health article body text from live public HTML. Read-only; no WordPress credentials.',{url:z.string().url(),maxChars:z.number().int().min(2000).max(100000).optional()},a=>readArticle(a.url,a.maxChars||80000));
- add('gsc_report','Read real Search Console queries or pages for saglikliturkiye.net via authorized existing SEO API. Pass pageUrl to get only the queries of that one page. No write access.',{
+ add('gsc_report','Read real Search Console queries or pages for saglikliturkiye.net via authorized existing SEO API. view=top_queries returns up to 150 queries ranked by impressions with the pages Google showed for each. Pass pageUrl to get only the queries of that one page. No write access.',{
   startDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  view:z.enum(['queries','pages']).optional(),
+  view:z.enum(['queries','pages','top_queries']).optional(),
   property:z.enum(['url_prefix','domain']).optional(),
   pageUrl:z.string().url().optional()
  },async a=>{
   if(a.startDate>a.endDate)throw Error('startDate must not exceed endDate');
   const siteUrl=a.property==='domain'?'sc-domain:saglikliturkiye.net':SITE;
   if(a.pageUrl){
-    if(a.view==='pages')throw Error('pageUrl works with view=queries only');
+    if(a.view&&a.view!=='queries')throw Error('pageUrl works with view=queries only');
     return googleReport('/gsc-page-queries',{siteUrl,pageUrl:permitted(a.pageUrl),startDate:a.startDate,endDate:a.endDate,rowLimit:5000});
   }
+  if(a.view==='top_queries')return googleReport('/gsc-data',{siteUrl,startDate:a.startDate,endDate:a.endDate,rowLimit:5000,dimensions:['query','page']},topQueries);
   return googleReport(a.view==='pages'?'/gsc-pages':'/gsc-data',{
     siteUrl,startDate:a.startDate,endDate:a.endDate,rowLimit:50,
     ...(a.view==='pages'?{}:{dimensions:['query']})

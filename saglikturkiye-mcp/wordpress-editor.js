@@ -3,6 +3,7 @@
 // Writes need ALL of: write:wp OAuth scope, WP_WRITE_ENABLED=true, a saved backup, the exact
 // preview confirmation and, for anything not draft/pending, WP_LIVE_WRITE_ENABLED=true.
 import { createHash } from 'node:crypto';
+import sharp from 'sharp';
 import { z } from 'zod';
 
 export const WP_ORIGIN = 'https://saglikliturkiye.net';
@@ -27,16 +28,17 @@ function canonical(value) {
 }
 const digest = value => createHash('sha256').update(canonical(value)).digest('hex');
 
-export async function wpJson(path, method = 'GET', body) {
+export async function wpJson(path, method = 'GET', body, upload) {
   // Only paths built in this module reach here. Credentials are never sent elsewhere or redirected.
   const url = new URL(path, WP_ORIGIN);
   if (url.origin !== WP_ORIGIN || !url.pathname.startsWith('/wp-json/')) throw new Error('WordPress path rejected');
   const headers = { Authorization: credentials(), Accept: 'application/json', 'User-Agent': AGENT };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (upload) { headers['Content-Type'] = 'image/webp'; headers['Content-Disposition'] = 'attachment; filename="' + upload.name + '"'; }
   const after = method === 'POST' ? '; read the post before retrying' : '';
   let response, raw;
   try {
-    response = await fetch(url, { method, headers, redirect: 'error', signal: AbortSignal.timeout(25000), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    response = await fetch(url, { method, headers, redirect: 'error', signal: AbortSignal.timeout(25000), ...(upload ? { body: upload.bytes } : body !== undefined ? { body: JSON.stringify(body) } : {}) });
     raw = await response.text();
   } catch {
     throw new Error(method === 'POST' ? 'WordPress write outcome UNKNOWN' + after : 'WordPress read failed or timed out');
@@ -155,10 +157,116 @@ async function updateSeo(a, auth) {
   });
 }
 
+// New articles: always created as a draft, published only by a separate, rate-limited call.
+export const createEnabled = () => process.env.WP_CREATE_ENABLED === 'true';
+const MIN_DAYS_BETWEEN_NEW_POSTS = 5;
+const fold = v => String(v ?? '').toLocaleLowerCase('tr').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i').replace(/&[#a-z0-9]+;/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+async function listMedia(a) {
+  const q = new URLSearchParams({ media_type: 'image', per_page: '20', page: String(a.page ?? 1), _fields: 'id,alt_text,source_url,title' });
+  if (a.search) q.set('search', a.search);
+  const { data } = await wpJson('/wp-json/wp/v2/media?' + q);
+  if (!Array.isArray(data)) throw new Error('Unexpected media listing');
+  return data;
+}
+// Files arrive as temporary ChatGPT download links; no other host is ever fetched.
+const FILE_HOSTS = ['oaiusercontent.com', 'openai.com', 'chatgpt.com'];
+const MAX_SOURCE = 20_000_000, MAX_WEBP = 100_000;
+async function downloadImage(link) {
+  let url;
+  try { url = new URL(link); } catch { throw new Error('IMAGE_REFUSED: invalid file link'); }
+  if (url.protocol !== 'https:' || url.port || url.username || !FILE_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h)))
+    throw new Error('IMAGE_REFUSED: file host not allowed (' + url.hostname.slice(0, 100) + ')');
+  let response;
+  try { response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20000) }); } catch { throw new Error('IMAGE_DOWNLOAD_FAILED: file link did not open'); }
+  if (!response.ok) throw new Error('IMAGE_DOWNLOAD_FAILED: HTTP ' + response.status);
+  if (Number(response.headers.get('content-length') || 0) > MAX_SOURCE) throw new Error('IMAGE_REFUSED: file too large');
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > MAX_SOURCE) throw new Error('IMAGE_REFUSED: file too large');
+  return bytes;
+}
+export async function toWebp(source) {
+  let info;
+  try { info = await sharp(source, { limitInputPixels: 40_000_000 }).metadata(); } catch { throw new Error('IMAGE_REFUSED: not a readable image'); }
+  if (!['png', 'jpeg', 'webp'].includes(info.format)) throw new Error('IMAGE_REFUSED: PNG, JPEG or WebP only');
+  if (info.width < 800 || info.height < 450) throw new Error('IMAGE_REFUSED: at least 800x450 pixels needed');
+  const sized = await sharp(source, { limitInputPixels: 40_000_000 }).rotate().resize(1200, 675, { fit: 'cover' }).png({ compressionLevel: 1 }).toBuffer();
+  for (const quality of [80, 72, 64, 56, 48, 40]) {
+    const bytes = await sharp(sized).webp({ quality, effort: 5 }).toBuffer();
+    if (bytes.length <= MAX_WEBP) return { bytes, quality };
+  }
+  throw new Error('IMAGE_REFUSED: could not be reduced below 100 KB');
+}
+async function uploadImage(a, auth) {
+  return exclusive('upload', async () => {
+    checkCreate(isAuthorized(auth));
+    if (!a.altText.trim()) throw new Error('Empty altText refused');
+    const { bytes, quality } = await toWebp(await downloadImage(a.image.download_url));
+    const { data } = await wpJson('/wp-json/wp/v2/media?context=edit', 'POST', undefined, { name: a.fileName + '.webp', bytes });
+    if (!Number.isSafeInteger(data?.id)) throw new Error('UPLOAD_UNVERIFIED: no media id returned; check wp_list_media before retrying');
+    let after;
+    try {
+      await wpJson('/wp-json/wp/v2/media/' + data.id, 'POST', { alt_text: a.altText, title: a.altText });
+      after = (await wpJson('/wp-json/wp/v2/media/' + data.id + '?_fields=id,alt_text,source_url,mime_type,media_type')).data;
+    } catch { throw new Error('UPLOAD_UNVERIFIED: image ' + data.id + ' uploaded but its alt text is not confirmed; do not upload it again'); }
+    return { mode: 'uploaded', verified: after?.media_type === 'image' && after.mime_type === 'image/webp' && plain(after.alt_text) === plain(a.altText),
+      mediaId: data.id, url: after?.source_url, altText: after?.alt_text, width: 1200, height: 675, kilobytes: Math.round(bytes.length / 1024), quality };
+  });
+}
+function checkCreate(authorized) {
+  if (!authorized || !createEnabled()) throw new Error('CREATE_DISABLED: requires write:wp OAuth scope, WP_WRITE_ENABLED=true and WP_CREATE_ENABLED=true');
+}
+async function createDraft(a, auth, who) {
+  return exclusive('create', async () => {
+    checkCreate(isAuthorized(auth));
+    if (!a.title.trim() || !a.content.trim()) throw new Error('Empty title or content refused');
+    const known = new Set((await listCategories()).map(c => c.id));
+    if (new Set(a.categories).size !== a.categories.length || a.categories.some(id => !known.has(id))) throw new Error('Unknown or duplicate category refused: use only ids from wp_list_categories');
+    const { data: image } = await wpJson('/wp-json/wp/v2/media/' + a.featuredMedia + '?_fields=id,media_type');
+    if (image?.id !== a.featuredMedia || image.media_type !== 'image') throw new Error('featuredMedia must be an existing image id from wp_list_media');
+    // Any status counts, so an interrupted run cannot leave two copies of one article.
+    const { data: same } = await wpJson('/wp-json/wp/v2/posts?' + new URLSearchParams({ context: 'edit', status: STATUSES.join(','), slug: a.slug, _fields: 'id,status,slug' }));
+    const { data: near } = await wpJson('/wp-json/wp/v2/posts?' + new URLSearchParams({ context: 'edit', status: STATUSES.join(','), search: a.title, per_page: '50', _fields: 'id,status,slug,title' }));
+    if (!Array.isArray(same) || !Array.isArray(near)) throw new Error('Duplicate check failed; nothing created');
+    const clash = same[0] ?? near.find(p => fold(p.title?.raw ?? p.title?.rendered) === fold(a.title));
+    if (clash) throw new Error('DUPLICATE_POST: post ' + clash.id + ' (' + clash.status + ') already has this address or title; nothing created');
+    const { data } = await wpJson('/wp-json/wp/v2/posts?context=edit', 'POST', { status: 'draft', title: a.title, slug: a.slug, content: a.content, excerpt: a.excerpt ?? '', categories: a.categories, featured_media: a.featuredMedia });
+    if (!Number.isSafeInteger(data?.id)) throw new Error('CREATE_UNVERIFIED: no post id returned; list drafts before retrying');
+    let after;
+    try { after = await rawPost(data.id); } catch { throw new Error('CREATE_UNVERIFIED: draft ' + data.id + ' could not be read back; read it before retrying'); }
+    const mismatch = [after.status !== 'draft' && 'status', after.slug !== a.slug && 'slug', after.author !== who.id && 'author', after.title.raw !== a.title && 'title',
+      after.content.raw !== a.content && 'content', after.featured_media !== a.featuredMedia && 'featured_media', !sameIds(after.categories, a.categories) && 'categories'].filter(Boolean);
+    return { mode: 'draft_created', verified: mismatch.length === 0, mismatch, postId: data.id, status: after.status, slug: after.slug,
+      next: 'Not public yet. Set Rank Math fields with wp_update_post_seo_meta, read the draft once more, then call wp_publish_new_post.' };
+  });
+}
+async function publishNew(a, auth, who) {
+  return exclusive('publish', async () => {
+    checkCreate(isAuthorized(auth));
+    if (!liveEnabled()) throw new Error('LIVE_WRITE_DISABLED');
+    const post = await rawPost(a.postId);
+    if (post.status !== 'draft' || post.author !== who.id) throw new Error('PUBLISH_REFUSED: only a draft created by this bridge can be published');
+    if (!post.featured_media || !post.categories?.length) throw new Error('PUBLISH_REFUSED: featured image or category missing');
+    const seo = await readSeo(a.postId);
+    if (!String(seo.focus_keyword ?? '').trim()) throw new Error('PUBLISH_REFUSED: set the Rank Math focus keyword first');
+    const { data: last } = await wpJson('/wp-json/wp/v2/posts?' + new URLSearchParams({ context: 'edit', status: 'publish,future', author: String(who.id), orderby: 'date', order: 'desc', per_page: '1', _fields: 'id,date_gmt' }));
+    if (!Array.isArray(last)) throw new Error('Interval check failed; nothing published');
+    if (last.length) {
+      const age = (Date.now() - Date.parse(last[0].date_gmt + 'Z')) / 86400000;
+      // Six hours of slack, so a run that starts slightly earlier than the last one is not refused.
+      if (!(age >= MIN_DAYS_BETWEEN_NEW_POSTS - 0.25)) throw new Error('TOO_SOON: post ' + last[0].id + ' was published at ' + last[0].date_gmt + ' GMT; wait ' + MIN_DAYS_BETWEEN_NEW_POSTS + ' days between new articles');
+    }
+    await wpJson(postPath(a.postId), 'POST', { status: 'publish' });
+    let after;
+    try { after = await rawPost(a.postId); } catch { throw new Error('PUBLISH_UNVERIFIED: read the post before retrying'); }
+    if (after.status !== 'publish' || after.content.raw !== post.content.raw || after.slug !== post.slug) throw new Error('PUBLISH_UNVERIFIED: status, content or address differs; inspect the post');
+    return { mode: 'published', verified: true, postId: after.id, link: after.link, date: after.date };
+  });
+}
+
 export function registerEditorTools(server, auth) {
   const pid = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-  const add = (name, description, inputSchema, mutation, handler) => server.registerTool(name,
-    { description, inputSchema, annotations: { readOnlyHint: !mutation, destructiveHint: mutation, idempotentHint: !mutation, openWorldHint: true } },
+  const add = (name, description, inputSchema, mutation, handler, meta) => server.registerTool(name,
+    { description, inputSchema, ...(meta ? { _meta: meta } : {}), annotations: { readOnlyHint: !mutation, destructiveHint: mutation, idempotentHint: !mutation, openWorldHint: true } },
     async args => {
       try {
         const who = await identity();
@@ -167,7 +275,7 @@ export function registerEditorTools(server, auth) {
       } catch (e) { return { isError: true, content: [{ type: 'text', text: String(e.message ?? e) }] }; }
     });
   add('wp_access_check', 'Verify the dedicated WordPress Editor account and report whether writing is enabled. Read only.', {}, false,
-    async (_a, who) => { const w = isAuthorized(auth); return { ...who, writeEnabled: w, liveWriteEnabled: w && liveEnabled() }; });
+    async (_a, who) => { const w = isAuthorized(auth); return { ...who, writeEnabled: w, liveWriteEnabled: w && liveEnabled(), createEnabled: w && createEnabled() }; });
   add('wp_list_posts', 'List regular WordPress posts with exact pagination, IDs, titles, status and URL. Read only.',
     { page: z.number().int().min(1).max(10000).optional(), perPage: z.number().int().min(1).max(50).optional(), status: z.enum(STATUSES).optional(), search: z.string().max(200).optional() }, false, listPosts);
   add('wp_list_categories', 'List the existing categories with id, name and post count. Read only.', {}, false, listCategories);
@@ -183,4 +291,14 @@ export function registerEditorTools(server, auth) {
     { postId: pid,
       changes: z.object({ title: z.string().max(500).optional(), content: z.string().max(180000).optional(), excerpt: z.string().max(15000).optional(), categories: z.array(z.number().int().positive()).min(1).max(3).optional() }).strict(),
       ...applyArgs }, true, a => updatePost(a, auth));
+  add('wp_list_media', 'Search the existing image library (id, title, alt text, URL) to choose a featured image. Read only.', { search: z.string().max(100).optional(), page: z.number().int().min(1).max(500).optional() }, false, listMedia);
+  add('wp_upload_image', 'Upload ONE image generated in this chat to the WordPress library. It is cropped to 1200x675 and converted to WebP under 100 KB. Returns mediaId (for featuredMedia) and url (for an image block in the article).',
+    { image: z.object({ download_url: z.string().max(4000), file_id: z.string().max(300), mime_type: z.string().optional(), file_name: z.string().optional() }).describe('The generated image file.'),
+      fileName: z.string().regex(/^[a-z0-9]+(-[a-z0-9]+)*$/).max(80).describe('Descriptive lowercase file name without extension.'), altText: z.string().min(5).max(160) },
+    true, a => uploadImage(a, auth), { 'openai/fileParams': ['image'] });
+  add('wp_create_draft_post', 'Create ONE new article as a draft, never public. Refuses an address or title that already exists. Uses existing categories and an existing library image only.',
+    { title: z.string().min(5).max(200), slug: z.string().regex(/^[a-z0-9]+(-[a-z0-9]+)*$/).max(90), content: z.string().min(500).max(180000), excerpt: z.string().max(1000).optional(),
+      categories: z.array(pid).min(1).max(3), featuredMedia: pid }, true, (a, who) => createDraft(a, auth, who));
+  add('wp_publish_new_post', 'Publish a draft created with wp_create_draft_post. Refuses posts by other authors, missing image, category or focus keyword, and less than 5 days since the last new article.',
+    { postId: pid }, true, (a, who) => publishNew(a, auth, who));
 }
