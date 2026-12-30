@@ -27,7 +27,7 @@ function permitted(value) {
   if (u.protocol !== 'https:' || !hostAllowed(u.hostname) || u.username || u.password || u.port) throw Error('Only HTTPS saglikliturkiye.net URLs allowed');
   return u.href;
 }
-const metadata = () => ({ resource: RESOURCE, authorization_servers: [ISSUER.replace(/\/$/,'')], scopes_supported: writeEnabled() ? ['read:seo','write:wp'] : ['read:seo'], bearer_methods_supported: ['header'] });
+const metadata = () => ({ resource: RESOURCE, authorization_servers: [ISSUER.replace(/\/$/,'')], scopes_supported: writeEnabled() ? ['read:seo','write:wp','offline_access'] : ['read:seo','offline_access'], bearer_methods_supported: ['header'] });
 app.get('/.well-known/oauth-protected-resource', (_q,r)=>r.json(metadata()));
 app.get('/.well-known/oauth-protected-resource/mcp', (_q,r)=>r.json(metadata()));
 app.get('/health', (_q,r)=>r.json({ok:true,service:'saglikturkiye-mcp',site:SITE,authConfigured:!!ALLOWED_SUB}));
@@ -41,7 +41,7 @@ async function auth(req,res,next) {
     if (payload.sub !== ALLOWED_SUB || !scopes.includes('read:seo')) return res.status(403).json({error:'Forbidden'});
     req.auth = { subject: payload.sub, scopes };
     next();
-  } catch { return res.status(401).json({error:'Invalid OAuth token'}); }
+  } catch { return res.status(401).set('WWW-Authenticate','Bearer error="invalid_token", resource_metadata="'+RESOURCE+'/.well-known/oauth-protected-resource/mcp"').json({error:'Invalid OAuth token'}); }
 }
 async function fetchText(url, accept='text/html') {
   permitted(url);

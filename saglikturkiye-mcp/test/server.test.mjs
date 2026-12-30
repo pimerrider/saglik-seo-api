@@ -14,7 +14,7 @@ for (const [port, on] of [[39411, false], [39412, true]]) {
     const base = 'http://127.0.0.1:' + port;
     assert.equal((await (await fetch(base + '/health')).json()).ok, true);
     const meta = await (await fetch(base + '/.well-known/oauth-protected-resource/mcp')).json();
-    assert.deepEqual(meta.scopes_supported, on ? ['read:seo', 'write:wp'] : ['read:seo']);
+    assert.deepEqual(meta.scopes_supported, on ? ['read:seo', 'write:wp', 'offline_access'] : ['read:seo', 'offline_access']);
     const post = headers => fetch(base + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}' });
     assert.equal((await post({})).status, 401);
     assert.equal((await post({ authorization: 'Bearer sahte.token.degeri' })).status, 401);
